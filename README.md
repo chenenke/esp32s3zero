@@ -1,0 +1,79 @@
+# esp32s3zero — ESP32-S3-Nano + 1.69" ST7789V 屏
+
+微雪 ESP32-S3-Nano（ESP32-S3R8，16MB Flash / 8MB PSRAM）驱动 1.69 寸 8 针蓝板 TFT
+（ST7789V，240×280，金逸晨模块）的工程。驱动组件复用自 `D:\hardware\esp32s31zero`
+（同一块屏在 ESP32-S31-Zero 上已实机验证过）。
+
+## 当前固件：桌面时钟 & 天气站
+
+- WiFi 连接（凭据在 `main/wifi_creds.h`，勿公开提交）
+- SNTP 对时（阿里云 NTP，Asia/Shanghai）
+- Open-Meteo 免费天气（HTTPS + 证书 bundle，无需 API key；城市坐标在 main.c 顶部）
+- 界面：城市 / 日期星期 / 大数字时钟（冒号闪烁+秒进度条）/ 天气现象 / 大号温度 /
+  体感温度 / WiFi 信号与 IP 状态栏；全部区域局部刷新，无整屏闪烁
+- 天气获取：成功前 30s 重试，成功后 10 分钟刷新
+
+实测（2026-12-19，济南）：WiFi ~7s 连通，NTP ~35s 对时，天气正常拉取。
+
+## 接线
+
+屏模块 8 针：7 根全走 Nano **右侧排针**（只有 VCC 去左列）：
+
+| 屏引脚 | Nano 排针 | 位置 | GPIO |
+|---|---|---|---|
+| GND | GND | 右列，D2 和 RST 之间 | — |
+| VCC | 3V3 | **左列第 2 脚** | — |
+| SCL | D12 | 右列第 1 脚（顶部） | GPIO47 |
+| SDA | D11 | 右列第 2 脚 | GPIO38 |
+| RES | D5 | 右列第 8 脚 | GPIO8 |
+| DC | D4 | 右列第 9 脚 | GPIO7 |
+| CS | D3 | 右列第 10 脚 | GPIO6 |
+| BLK | D2 | 右列第 11 脚（紧挨 GND） | GPIO5 |
+
+Nano 两列排针完整丝印（从上往下，USB 朝上）：
+
+```
+左列                右列
+D13  (GPIO48)      D12  (GPIO47) ← SCL
+3V3  ← VCC ───────  D11  (GPIO38) ← SDA
+B0   (GPIO46)      D10  (GPIO21)
+A0   (GPIO1)       D9   (GPIO18)
+A1   (GPIO2)       D8   (GPIO17)
+A2   (GPIO3)       D7   (GPIO10)
+A3   (GPIO4)       D6   (GPIO9)
+A4   (GPIO11/SDA)  D5   (GPIO8)  ← RES
+A5   (GPIO12/SCL)  D4   (GPIO7)  ← DC
+A6   (GPIO13)      D3   (GPIO6)  ← CS
+A7   (GPIO14)      D2   (GPIO5)  ← BLK
+VBUS (5V)          GND  ←─────── GND
+B1   (GPIO0/BOOT)  RST  (复位键引出)
+GND                RX0  (GPIO44)
+VIN  (6~21V输入)    TX0  (GPIO43)
+```
+
+注意：
+- **这块板没有 BOOT 键**！进下载模式：短接 B1 与 GND（左列底部相邻两脚）再插 USB 上电，
+  烧完后拔掉短接线。烧入我们的固件后（USB Serial/JTAG 控制台），以后可自动进下载
+- Nano 的 RGB 灯与 SPI 引脚（48/47/38）复用，刷屏时 RGB 微亮/闪属正常现象
+- 避开 GPIO0（BOOT）、GPIO45/46（strapping）、GPIO19/20（USB）、GPIO43/44（UART0）
+
+## 构建 / 烧录
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 build
+powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 flashmon COMx   # COMx 换成实际串口
+```
+
+build.ps1 已处理：Git Bash 调起时清理 MSYS 环境变量、手工设置 IDF v6.1 工具链 PATH、
+`ESP_IDF_VERSION`（idf_component_manager 缺它会崩溃）。
+
+## Demo 内容（main.c）
+
+1. 纯色轮播（白黑红绿蓝）— 验证背光、反显、RGB 顺序
+2. 整屏填充测速（log 里看 fps）
+3. 四方向旋转测试图 — 验证 MADCTL 与 GRAM 偏移（四边框完整可见 = 偏移正确）
+4. 彩虹动效 — 看刷新率与撕裂
+5. 停在测试图
+
+屏参数：竖屏 240×280，GRAM 240×320，y 偏移 20（横屏 x 偏移 20），0x21 反色，
+初始化序列移植自厂家 STM32 例程 `tftlcd.c` 的 `TFT==169` 分支。

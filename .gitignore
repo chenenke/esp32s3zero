@@ -1,0 +1,13 @@
+# ESP-IDF 构建产物
+build/
+sdkconfig
+dependencies.lock
+managed_components/
+
+# WiFi 凭据（本地填写，勿提交）
+main/wifi_creds.h
+
+# 日志与临时输出（注意别用 *.txt，会误伤 CMakeLists.txt）
+*.log
+applog*.txt
+boot*.txt
