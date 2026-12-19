@@ -34,10 +34,13 @@
 
 #include "wifi_creds.h"
 
-/* 城市坐标（济南；改成自己的：open-meteo 官网可查） */
+/* ============ 用户配置（改这里） ============ */
+/* 天气城市：经纬度在 https://open-meteo.com 首页地图上点一下即可获得 */
 #define WEATHER_LAT   36.6512
 #define WEATHER_LON   117.1201
 #define WEATHER_PLACE "JINAN"
+/* WiFi：复制 main/wifi_creds.h.example 为 wifi_creds.h 并填入 SSID/密码 */
+/* =========================================== */
 
 static const char *TAG = "clock";
 
