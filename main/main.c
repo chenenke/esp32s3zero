@@ -1,32 +1,34 @@
 /**
- * ESP32-S3-Nano + 1.69" ST7789V —— 桌面时钟 & 天气站
+ * ESP32-S3-Nano + 1.69" ST7789V —— A股盯盘器
  *
- * 功能：
- *   - WiFi 连接（凭据在 wifi_creds.h，或用 menuconfig 的例子里改）
- *   - SNTP 对时（默认 Asia/Shanghai）
- *   - 大数字时钟 HH:MM（秒点闪烁 + 秒进度条）
- *   - Open-Meteo 免费天气 API（无需 key，HTTPS）：
- *     当前温度 / 体感 / 天气现象 / 风速 / 湿度，10 分钟刷新
- *   - 状态栏：WiFi 信号 + IP；未联网时显示本地运行时间
+ * 数据源：腾讯免费行情接口 http://qt.gtimg.cn/q=sh600519,sz000001
+ *   无需 API key，明文 HTTP（省 TLS 内存）；返回 GBK 文本、'~' 分隔字段。
+ *   屏上字库仅 ASCII，所以标的显示名在配置里用英文/拼音。
+ *
+ * 界面（240×280 竖屏，单页一只标的，自动轮播）：
+ *   顶部：显示名 + 代码
+ *   中部：当前价大字（2x）+ 涨跌额/涨跌幅（A股配色：涨红跌绿）
+ *   下部：开/高/低/昨收 + 数据时间戳
+ *   状态栏：本地时间（NTP）+ 行情状态
  *
  * 接线：SCL→D12(47) SDA→D11(38) RES→D5(8) DC→D4(7) CS→D3(6) BLK→D2(5)
  *       GND→右列GND VCC→3V3
  */
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <stdint.h>
 #include <time.h>
-#include <sys/time.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_http_client.h"
-#include "esp_crt_bundle.h"
-#include "esp_timer.h"
 #include "nvs_flash.h"
 
 #include "st7789.h"
@@ -35,18 +37,41 @@
 #include "wifi_creds.h"
 
 /* ============ 用户配置（改这里） ============ */
-/* 天气城市：经纬度在 https://open-meteo.com 首页地图上点一下即可获得 */
-#define WEATHER_LAT   36.6512
-#define WEATHER_LON   117.1201
-#define WEATHER_PLACE "JINAN"
-/* WiFi：复制 main/wifi_creds.h.example 为 wifi_creds.h 并填入 SSID/密码 */
+/* 自选列表：code 填腾讯代码（sh/sz/bj 前缀），name 用 ASCII（字库无中文） */
+#define STOCK_COUNT 3
+static const struct { const char *code; const char *name; } s_watch[] = {
+    { "sh000001", "SH INDEX" },
+    { "sh600519", "MOUTAI" },
+    { "sz300750", "CATL" },
+};
+#define PAGE_SECONDS   6      /* 轮播间隔 */
+#define REFRESH_TRADING 15    /* 交易时段刷新间隔（秒） */
+#define REFRESH_IDLE    120   /* 休市刷新间隔（秒） */
+/* WiFi：复制 main/wifi_creds.h.example 为 wifi_creds.h 并填入 */
 /* =========================================== */
 
-static const char *TAG = "clock";
+static const char *TAG = "watch";
 
-/* ---------------- 显示辅助 ---------------- */
+#define COL_BG    0x0000
+#define COL_FG    0xFFFF
+#define COL_DIM   ST7789_GRAY
+#define COL_UP    0xF800   /* A股：涨红 */
+#define COL_DOWN  0x07E0   /* A股：跌绿 */
+#define COL_FLAT  0xFFFF
 
-/* 把 8x16 字库放大 n 倍绘制（大数字时钟用） */
+typedef struct {
+    bool valid;
+    char code[12];
+    char time[16];      /* "MM-DD HH:MM" */
+    float cur, prev, open, high, low, chg, pct;
+} quote_t;
+
+static quote_t g_q[STOCK_COUNT];
+static bool g_wifi_ok = false, g_ntp_ok = false;
+static char g_ip[16];
+
+/* ---------------- 大字号绘制（字库 LSB 在左） ---------------- */
+
 static void draw_big_char(uint16_t x, uint16_t y, char c, uint16_t fg, uint16_t bg, int scale)
 {
     if (c < 0x20 || c > 0x7E) c = '?';
@@ -54,7 +79,7 @@ static void draw_big_char(uint16_t x, uint16_t y, char c, uint16_t fg, uint16_t 
     for (int r = 0; r < 16; r++) {
         uint8_t bits = glyph[r];
         for (int b = 0; b < 8; b++) {
-            uint16_t color = (bits & (1 << b)) ? fg : bg;   /* 字库 LSB 在左 */
+            uint16_t color = (bits & (1 << b)) ? fg : bg;   /* LSB 在左 */
             st7789_fill_rect(x + b * scale, y + r * scale, scale, scale, color);
         }
     }
@@ -62,9 +87,7 @@ static void draw_big_char(uint16_t x, uint16_t y, char c, uint16_t fg, uint16_t 
 
 static void draw_big_string(uint16_t x, uint16_t y, const char *s, uint16_t fg, uint16_t bg, int scale)
 {
-    for (; *s; s++, x += 8 * scale) {
-        draw_big_char(x, y, *s, fg, bg, scale);
-    }
+    for (; *s; s++, x += 8 * scale) draw_big_char(x, y, *s, fg, bg, scale);
 }
 
 static uint16_t big_string_width(const char *s, int scale)
@@ -72,55 +95,22 @@ static uint16_t big_string_width(const char *s, int scale)
     return (uint16_t)(strlen(s) * 8 * scale);
 }
 
-/* ---------------- 状态 ---------------- */
-
-typedef struct {
-    bool wifi_ok;
-    bool ntp_ok;
-    int rssi;
-    char ip[16];
-    float temp;          /* 当前温度 °C */
-    float feels;         /* 体感温度 */
-    int humidity;        /* 湿度 % */
-    float wind;          /* 风速 m/s */
-    int wcode;           /* WMO weather code */
-    bool weather_ok;
-} app_state_t;
-
-static app_state_t g_st = { .temp = -999 };
-
-static const char *wmo_text(int code)
-{
-    if (code == 0)  return "CLEAR";
-    if (code <= 2)  return "PARTLY";
-    if (code == 3)  return "CLOUDY";
-    if (code <= 48) return "FOG";
-    if (code <= 57) return "DRIZZLE";
-    if (code <= 67) return "RAIN";
-    if (code <= 77) return "SNOW";
-    if (code <= 82) return "SHOWERS";
-    if (code >= 95) return "THUNDER";
-    return "--";
-}
-
-/* ---------------- WiFi + SNTP ---------------- */
+/* ---------------- WiFi + SNTP（与时钟版相同） ---------------- */
 
 static void on_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
-    snprintf(g_st.ip, sizeof(g_st.ip), IPSTR, IP2STR(&ev->ip_info.ip));
-    g_st.wifi_ok = true;
-    ESP_LOGI(TAG, "got ip %s", g_st.ip);
+    snprintf(g_ip, sizeof(g_ip), IPSTR, IP2STR(&ev->ip_info.ip));
+    g_wifi_ok = true;
 }
 
 static void on_disconnect(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    g_st.wifi_ok = false;
-    ESP_LOGW(TAG, "wifi disconnected, retrying");
+    g_wifi_ok = false;
     esp_wifi_connect();
 }
 
-static void wifi_start(void)
+static void net_start(void)
 {
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_netif_init());
@@ -139,179 +129,203 @@ static void wifi_start(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_connect());
-}
 
-static void sntp_start(void)
-{
-    /* lwip 默认 CONFIG_LWIP_SNTP_MAX_SERVERS=1，多服务器会 init 失败 */
-    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
-    ESP_ERROR_CHECK(esp_netif_sntp_init(&cfg));
+    /* lwip 默认 CONFIG_LWIP_SNTP_MAX_SERVERS=1，只能配 1 个服务器 */
+    esp_sntp_config_t sc = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
+    ESP_ERROR_CHECK(esp_netif_sntp_init(&sc));
     setenv("TZ", "CST-8", 1);
     tzset();
 }
 
-/* ---------------- 天气 ---------------- */
+/* ---------------- 行情 ---------------- */
 
-static void weather_task(void *arg)
+static bool market_open(const struct tm *t)
 {
-    char url[256];
-    snprintf(url, sizeof(url),
-             "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
-             "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m"
-             "&timezone=auto",
-             WEATHER_LAT, WEATHER_LON);
+    if (t->tm_wday == 0 || t->tm_wday == 6) return false;
+    int hm = t->tm_hour * 100 + t->tm_min;
+    return (hm >= 915 && hm <= 1135) || (hm >= 1255 && hm <= 1505);
+}
 
-    while (1) {
-        char body[1024] = { 0 };
+/* 解析一条 v_code="..."（GBK 文本，'~' 分隔），只取数字字段避开中文 */
+static void parse_quote(const char *seg, quote_t *q)
+{
+    /* 跳到引号内第一个字段 */
+    const char *p = strchr(seg, '"');
+    if (!p) return;
+    p++;
 
-        esp_http_client_config_t hc = {
-            .url = url,
-            .crt_bundle_attach = esp_crt_bundle_attach,
-            .timeout_ms = 10000,
-        };
-        esp_http_client_handle_t client = esp_http_client_init(&hc);
-        if (client) {
-            int total = 0;
-            if (esp_http_client_open(client, 0) == ESP_OK) {
-                esp_http_client_fetch_headers(client);
-                /* 循环读：兼容 Content-Length 与 chunked（read 在 EOF/超时返回<=0） */
-                while (total < (int)sizeof(body) - 1) {
-                    int n = esp_http_client_read(client, body + total, sizeof(body) - 1 - total);
-                    if (n <= 0) break;
-                    total += n;
-                }
-                body[total] = 0;
-            }
-            int status = esp_http_client_get_status_code(client);
-            esp_http_client_cleanup(client);
-
-            if (status == 200 && total > 0) {
-                /* 响应固定结构 current:{...}，按字段名逐个定位（IDF6.1 已移除 cJSON 组件） */
-                const char *cur = strstr(body, "\"current\"");
-                const char *p;
-                float t = -999, f = -999, w = -1;
-                int hum = -1, code = -1;
-                if (cur) {
-                    if ((p = strstr(cur, "\"temperature_2m\"")))      sscanf(p, "%*[^:]:%f", &t);
-                    if ((p = strstr(cur, "\"relative_humidity_2m\""))) sscanf(p, "%*[^:]:%d", &hum);
-                    if ((p = strstr(cur, "\"apparent_temperature\""))) sscanf(p, "%*[^:]:%f", &f);
-                    if ((p = strstr(cur, "\"weather_code\"")))         sscanf(p, "%*[^:]:%d", &code);
-                    if ((p = strstr(cur, "\"wind_speed_10m\"")))       sscanf(p, "%*[^:]:%f", &w);
-                }
-                if (t > -900) {
-                    g_st.temp = t;
-                    g_st.feels = f;
-                    g_st.humidity = hum;
-                    g_st.wind = w;
-                    g_st.wcode = code;
-                    g_st.weather_ok = true;
-                    ESP_LOGI(TAG, "weather: %.1fC code=%d %s", g_st.temp, g_st.wcode, wmo_text(g_st.wcode));
-                }
-            } else {
-                ESP_LOGW(TAG, "weather http %d", status);
+    char field[32];
+    int idx = 0;
+    float cur = 0, prev = 0, open = 0, high = 0, low = 0, chg = 0, pct = 0;
+    char tstamp[20] = { 0 };
+    while (p && *p && *p != '"') {
+        const char *e = strchr(p, '~');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len < sizeof(field)) {
+            memcpy(field, p, len);
+            field[len] = 0;
+            switch (idx) {
+                case 3:  cur  = atof(field); break;   /* 当前价 */
+                case 4:  prev = atof(field); break;   /* 昨收 */
+                case 5:  open = atof(field); break;   /* 今开 */
+                case 30: strlcpy(tstamp, field, sizeof(tstamp)); break; /* yyyymmddHHMMSS */
+                case 31: chg  = atof(field); break;   /* 涨跌额 */
+                case 32: pct  = atof(field); break;   /* 涨跌幅% */
+                case 33: high = atof(field); break;   /* 最高 */
+                case 34: low  = atof(field); break;   /* 最低 */
             }
         }
-        /* 首次成功前 30s 快速重试（等 WiFi/NTP 就绪），成功后 10 分钟刷新 */
-        vTaskDelay(pdMS_TO_TICKS(g_st.weather_ok ? 10 * 60 * 1000 : 30 * 1000));
+        p = e ? e + 1 : NULL;
+        idx++;
+    }
+    if (cur <= 0) return;
+
+    q->cur = cur; q->prev = prev; q->open = open;
+    q->high = high; q->low = low; q->chg = chg; q->pct = pct;
+    /* tstamp: 20261219150345 -> "12-19 15:03" */
+    if (strlen(tstamp) >= 14) {
+        snprintf(q->time, sizeof(q->time), "%.2s-%.2s %.2s:%.2s",
+                 tstamp + 4, tstamp + 6, tstamp + 8, tstamp + 10);
+    }
+    q->valid = true;
+}
+
+static void fetch_all(void)
+{
+    char url[128] = "http://qt.gtimg.cn/q=";
+    for (int i = 0; i < STOCK_COUNT; i++) {
+        strlcat(url, s_watch[i].code, sizeof(url));
+        if (i < STOCK_COUNT - 1) strlcat(url, ",", sizeof(url));
+    }
+
+    static char body[2048];
+    esp_http_client_config_t hc = { .url = url, .timeout_ms = 8000 };
+    esp_http_client_handle_t client = esp_http_client_init(&hc);
+    if (!client) return;
+
+    int total = 0;
+    if (esp_http_client_open(client, 0) == ESP_OK) {
+        esp_http_client_fetch_headers(client);
+        /* chunked/分段响应中 read() 可能暂时返回负值，连续 3 次空读才算 EOF */
+        int empty = 0;
+        while (total < (int)sizeof(body) - 1 && empty < 3) {
+            int n = esp_http_client_read(client, body + total, sizeof(body) - 1 - total);
+            if (n > 0) { total += n; empty = 0; }
+            else { empty++; vTaskDelay(pdMS_TO_TICKS(50)); }
+        }
+        body[total] = 0;
+    }
+    int status = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+
+    if (status != 200 || total == 0) {
+        ESP_LOGW(TAG, "quote http %d (%d bytes)", status, total);
+        return;
+    }
+    ESP_LOGI(TAG, "quote body %d bytes", total);
+
+    /* 逐条解析 v_code="..."，按 ';' 分段（段间可能带 \r\n，先跳过空白） */
+    for (int i = 0; i < STOCK_COUNT; i++) g_q[i].valid = false;
+    char *seg = body;
+    while (seg && *seg) {
+        while (*seg == '\r' || *seg == '\n' || *seg == ' ') seg++;
+        if (!*seg) break;
+        char *end = strchr(seg, ';');
+        if (end) *end = 0;
+        if (strncmp(seg, "v_", 2) == 0 && strchr(seg, '=')) {
+            char code[12] = { 0 };
+            sscanf(seg, "v_%11[^=]", code);
+            for (int i = 0; i < STOCK_COUNT; i++) {
+                if (strcmp(code, s_watch[i].code) == 0) {
+                    strlcpy(g_q[i].code, code, sizeof(g_q[i].code));
+                    parse_quote(seg, &g_q[i]);
+                    if (g_q[i].valid) {
+                        ESP_LOGI(TAG, "%s %.2f %+.2f %+.2f%% %s",
+                                 s_watch[i].name, g_q[i].cur, g_q[i].chg, g_q[i].pct, g_q[i].time);
+                    }
+                }
+            }
+        }
+        seg = end ? end + 1 : NULL;
+    }
+}
+
+static void quote_task(void *arg)
+{
+    /* 先等 WiFi 就绪，避免首个周期把第一次拉取推迟到休市刷新间隔之后 */
+    while (!g_wifi_ok) vTaskDelay(pdMS_TO_TICKS(500));
+
+    while (1) {
+        fetch_all();
+        time_t now = time(NULL);
+        struct tm t;
+        localtime_r(&now, &t);
+        vTaskDelay(pdMS_TO_TICKS((market_open(&t) ? REFRESH_TRADING : REFRESH_IDLE) * 1000));
     }
 }
 
 /* ---------------- 界面 ---------------- */
 
-#define COL_BG     0x0000
-#define COL_FG     0xFFFF
-#define COL_DIM    ST7789_GRAY
-#define COL_TIME   0x07FF   /* cyan */
-#define COL_DATE   0xFFFF
-#define COL_WEATH  0xFFE0   /* yellow */
-#define COL_TEMP   0xFC00   /* orange */
-#define COL_BAR    0x07E0
-
-static const char *weekday_en(int w) /* 0=Sun */
+static void ui_draw_page(int i)
 {
-    static const char *d[] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
-    return d[w];
-}
+    const quote_t *q = &g_q[i];
+    uint16_t w = st7789_width(), h = st7789_height();
 
-static void ui_static(void)
-{
     st7789_fill_screen(COL_BG);
-    st7789_draw_string(4, 2, WEATHER_PLACE, COL_DIM, COL_BG, 12);
-}
 
-static void ui_status_line(void)
-{
-    char line[48];
-    if (g_st.wifi_ok) {
-        snprintf(line, sizeof(line), "WiFi %ddBm %s", g_st.rssi, g_st.ip);
+    /* 顶部：显示名 + 代码 + 页码 */
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%s", s_watch[i].name);
+    st7789_draw_string(8, 6, buf, COL_FG, COL_BG, 16);
+    snprintf(buf, sizeof(buf), "%s  [%d/%d]", s_watch[i].code, i + 1, STOCK_COUNT);
+    st7789_draw_string(8, 28, buf, COL_DIM, COL_BG, 12);
+
+    if (!q->valid) {
+        st7789_draw_string(8, 90, g_wifi_ok ? "fetching..." : "wifi connecting...", COL_DIM, COL_BG, 16);
+        return;
+    }
+
+    uint16_t trend = q->chg > 0.005f ? COL_UP : (q->chg < -0.005f ? COL_DOWN : COL_FLAT);
+
+    /* 当前价大字（2x）；指数和股价宽度不同，按字数自适应缩放 */
+    snprintf(buf, sizeof(buf), "%.2f", q->cur);
+    int scale = big_string_width(buf, 2) <= w - 16 ? 2 : 1;
+    uint16_t x = (w - big_string_width(buf, scale)) / 2;
+    draw_big_string(x, 58, buf, trend, COL_BG, scale);
+
+    /* 涨跌额 + 涨跌幅（1.5x 没有整数缩放，直接用 16px 字号放大空域） */
+    snprintf(buf, sizeof(buf), "%+.2f  %+.2f%%", q->chg, q->pct);
+    x = (w - (uint16_t)(strlen(buf) * 8)) / 2;
+    st7789_draw_string(x, 102, buf, trend, COL_BG, 16);
+
+    /* 开/高/低/昨收 */
+    snprintf(buf, sizeof(buf), "OPEN  %8.2f", q->open);
+    st7789_draw_string(8, 138, buf, COL_FG, COL_BG, 16);
+    snprintf(buf, sizeof(buf), "HIGH  %8.2f", q->high);
+    st7789_draw_string(8, 160, buf, COL_UP, COL_BG, 16);
+    snprintf(buf, sizeof(buf), "LOW   %8.2f", q->low);
+    st7789_draw_string(8, 182, buf, COL_DOWN, COL_BG, 16);
+    snprintf(buf, sizeof(buf), "PREV  %8.2f", q->prev);
+    st7789_draw_string(8, 204, buf, COL_DIM, COL_BG, 16);
+
+    /* 数据时间 */
+    snprintf(buf, sizeof(buf), "quote %s", q->time);
+    st7789_draw_string(8, 232, buf, COL_DIM, COL_BG, 12);
+
+    /* 底部状态栏 */
+    time_t now = time(NULL);
+    struct tm t;
+    localtime_r(&now, &t);
+    char line[40];
+    if (g_ntp_ok) {
+        snprintf(line, sizeof(line), "%02d:%02d %s", t.tm_hour, t.tm_min,
+                 market_open(&t) ? "LIVE" : "CLOSED");
     } else {
-        snprintf(line, sizeof(line), "WiFi connecting...");
+        snprintf(line, sizeof(line), "ntp...");
     }
-    /* 12px 行在 y=264 */
-    st7789_fill_rect(0, 262, st7789_width(), 14, COL_BG);
-    st7789_draw_string(4, 264, line, COL_DIM, COL_BG, 12);
+    st7789_fill_rect(0, h - 18, w, 18, COL_BG);
+    st7789_draw_string(8, h - 16, line, market_open(&t) ? COL_UP : COL_DIM, COL_BG, 12);
 }
-
-static void ui_clock(struct tm *tmv, int sec_prev, int min_prev, int day_prev)
-{
-    char buf[32];
-
-    if (tmv->tm_mday != day_prev) {  /* 日期行 */
-        snprintf(buf, sizeof(buf), "%s %04d-%02d-%02d",
-                 weekday_en(tmv->tm_wday), tmv->tm_year + 1900, tmv->tm_mon + 1, tmv->tm_mday);
-        st7789_fill_rect(0, 34, st7789_width(), 18, COL_BG);
-        st7789_draw_string(8, 36, buf, COL_DATE, COL_BG, 16);
-    }
-
-    if (tmv->tm_min != min_prev) {   /* HH:MM 大数字（3x 放大） */
-        snprintf(buf, sizeof(buf), "%02d:%02d", tmv->tm_hour, tmv->tm_min);
-        uint16_t x = (st7789_width() - big_string_width(buf, 3)) / 2;
-        st7789_fill_rect(0, 64, st7789_width(), 52, COL_BG);
-        draw_big_string(x, 66, buf, COL_TIME, COL_BG, 3);
-    } else {                          /* 秒点闪烁：只重画冒号区域 */
-        snprintf(buf, sizeof(buf), "%02d:%02d", tmv->tm_hour, tmv->tm_min);
-        uint16_t x = (st7789_width() - big_string_width(buf, 3)) / 2;
-        uint16_t colon_x = x + 8 * 3 * 2;
-        uint16_t fg = (tmv->tm_sec % 2) ? COL_TIME : COL_BG;
-        st7789_fill_rect(colon_x + 3, 66, 18, 48, COL_BG);
-        draw_big_char(colon_x, 66, ':', fg, COL_BG, 3);
-    }
-
-    /* 秒进度条（底部 2px） */
-    st7789_fill_rect(0, 122, (uint16_t)(st7789_width() * sec_prev / 60), 2, COL_BG);
-    st7789_fill_rect(0, 122, (uint16_t)(st7789_width() * tmv->tm_sec / 60), 2, COL_BAR);
-
-    if (!g_st.ntp_ok) {
-        st7789_draw_string(8, 132, "time: syncing NTP...", COL_DIM, COL_BG, 12);
-    } else {
-        st7789_fill_rect(8, 132, 160, 14, COL_BG);
-    }
-}
-
-static void ui_weather(void)
-{
-    char buf[48];
-    /* 天气现象 + 风速湿度行 */
-    st7789_fill_rect(0, 156, st7789_width(), 18, COL_BG);
-    if (g_st.weather_ok) {
-        snprintf(buf, sizeof(buf), "%s  wind %.0fkm/h  hum %d%%",
-                 wmo_text(g_st.wcode), g_st.wind, g_st.humidity);
-        st7789_draw_string(8, 158, buf, COL_WEATH, COL_BG, 16);
-
-        /* 大温度 2x */
-        snprintf(buf, sizeof(buf), "%.1f C", g_st.temp);
-        uint16_t x = (st7789_width() - big_string_width(buf, 2)) / 2;
-        st7789_fill_rect(0, 182, st7789_width(), 36, COL_BG);
-        draw_big_string(x, 184, buf, COL_TEMP, COL_BG, 2);
-
-        snprintf(buf, sizeof(buf), "feels %.1f C", g_st.feels);
-        st7789_draw_string(8, 226, buf, COL_DIM, COL_BG, 12);
-    } else {
-        st7789_draw_string(8, 158, "weather: fetching...", COL_DIM, COL_BG, 16);
-    }
-}
-
-/* ---------------- 主流程 ---------------- */
 
 void app_main(void)
 {
@@ -323,49 +337,26 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(st7789_init(&cfg));
     st7789_set_rotation(0);
-    ui_static();
+    st7789_fill_screen(COL_BG);
+    st7789_draw_string(8, 8, "stock watcher", COL_DIM, COL_BG, 16);
+    st7789_draw_string(8, 30, "booting...", COL_DIM, COL_BG, 12);
 
-    st7789_draw_string(8, 100, "desk clock booting", COL_DIM, COL_BG, 12);
+    net_start();
+    xTaskCreate(quote_task, "quote", 8192, NULL, 5, NULL);
 
-    wifi_start();
-    sntp_start();
-
-    xTaskCreate(weather_task, "weather", 8192, NULL, 5, NULL);
-
-    int min_prev = -1, day_prev = -1, sec_prev = -1, stat_prev = -1, wmin_prev = -1;
+    int page = 0;
+    int64_t last_flip = 0;
     while (1) {
         time_t now = time(NULL);
-        struct tm tmv;
-        localtime_r(&now, &tmv);
-
         bool synced = (now > 1700000000);
-        if (synced != g_st.ntp_ok) {
-            g_st.ntp_ok = synced;
-            st7789_fill_rect(8, 132, 200, 14, COL_BG);
-            if (synced) {
-                ESP_LOGI(TAG, "NTP synced");
-            }
-        }
+        if (synced != g_ntp_ok) g_ntp_ok = synced;
 
-        if (g_st.wifi_ok) {
-            wifi_ap_record_t ap;
-            if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) g_st.rssi = ap.rssi;
+        /* 每 PAGE_SECONDS 翻页；翻页才整页重画 */
+        if (last_flip == 0 || (esp_timer_get_time() - last_flip) / 1000000 >= PAGE_SECONDS) {
+            ui_draw_page(page);
+            page = (page + 1) % STOCK_COUNT;
+            last_flip = esp_timer_get_time();
         }
-
-        ui_clock(&tmv, sec_prev, min_prev, day_prev);
-        sec_prev = tmv.tm_sec;
-        min_prev = tmv.tm_min;
-        day_prev = tmv.tm_mday;
-
-        if (tmv.tm_sec % 5 == 0 && stat_prev != tmv.tm_sec / 5) {
-            ui_status_line();
-            stat_prev = tmv.tm_sec / 5;
-        }
-        if (g_st.weather_ok && wmin_prev != tmv.tm_min) {
-            ui_weather();
-            wmin_prev = tmv.tm_min;
-        }
-
         vTaskDelay(pdMS_TO_TICKS(200));
     }
 }

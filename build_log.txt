@@ -16,8 +16,7 @@ Merged 3 ELF sections.
 Successfully created ESP32-S3 image.
 Generated D:/hardware/esp32s3zero/build/esp32s3zero.bin
 [9/9] C:\WINDOWS\system32\cmd.exe /C "cd /D D:\hardware\esp32s3zero\build && C:\Users\chenenke\.espressif\python_env\idf6.1_py3.11_env\Scripts\python.exe C:/esp/v6.1.1/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app D:/hardware/esp32s3zero/build/partition_table/partition-table.bin D:/hardware/esp32s3zero/build/esp32s3zero.bin"
-esp32s3zero.bin binary size 0xf6e30 bytes. Smallest app partition is 0x100000 bytes. 0x91d0 bytes (4%) free.
-Warning: The smallest app partition is nearly full (4% free space left)!
+esp32s3zero.bin binary size 0xe6780 bytes. Smallest app partition is 0x100000 bytes. 0x19880 bytes (10%) free.
 Executing action: all (aliases: build)
 Running ninja in directory D:\hardware\esp32s3zero\build
 Executing "ninja all"...
